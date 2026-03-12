@@ -1,0 +1,106 @@
+
+name: CI
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+
+concurrency:
+  group: sync-to-gitlab-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  sync_to_gitlab:
+    name: 🔄 Sync to GitLab
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    
+    steps:
+      - name: 📂 Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🏗️ Ensure GitLab Repository Exists & Generate Sync Config
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_ADMIN_TOKEN }}
+          GITLAB_HOST: ${{ secrets.GITLAB_HOST }}
+          GITLAB_NAMESPACE: ${{ secrets.GITLAB_NAMESPACE }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          echo "🔍 Resolving GitLab namespace '$GITLAB_NAMESPACE' on $GITLAB_HOST..."
+
+          # Resolve namespace ID from group path
+          NAMESPACE_ID=$(curl -s \
+            --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+            "https://$GITLAB_HOST/api/v4/namespaces?search=$GITLAB_NAMESPACE" \
+            | python3 -c "import sys,json; ns=[n for n in json.load(sys.stdin) if n['path']=='$GITLAB_NAMESPACE']; print(ns[0]['id'] if ns else '')")
+
+          if [ -z "$NAMESPACE_ID" ]; then
+            echo "⚠️ GitLab namespace '$GITLAB_NAMESPACE' not found. Creating group..."
+            NAMESPACE_ID=$(curl -s --request POST \
+              --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+              --url "https://$GITLAB_HOST/api/v4/groups" \
+              --data "name=$GITLAB_NAMESPACE&path=$GITLAB_NAMESPACE&visibility=private" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))")
+            echo "✅ Group created with ID: $NAMESPACE_ID"
+          else
+            echo "✅ Namespace found with ID: $NAMESPACE_ID"
+          fi
+
+          # Try to fetch existing project
+          PROJECT_ID=$(curl -s \
+            --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+            "https://$GITLAB_HOST/api/v4/projects?search=$REPO_NAME&namespace_id=$NAMESPACE_ID" \
+            | python3 -c "import sys,json; projects=json.load(sys.stdin); match=[p for p in projects if p['path']=='$REPO_NAME']; print(match[0]['id'] if match else '')")
+
+          if [ -z "$PROJECT_ID" ]; then
+            echo "📦 Project not found. Creating '$GITLAB_NAMESPACE/$REPO_NAME'..."
+            PROJECT_ID=$(curl -s --request POST \
+              --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+              --url "https://$GITLAB_HOST/api/v4/projects" \
+              --data "name=$REPO_NAME&namespace_id=$NAMESPACE_ID&visibility=private" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))")
+            echo "✅ Project created with ID: $PROJECT_ID"
+          else
+            echo "✅ Project already exists with ID: $PROJECT_ID"
+          fi
+
+          if [ -z "$PROJECT_ID" ]; then
+            echo "❌ Failed to get or create GitLab project."
+            exit 1
+          fi
+
+          echo "⚙️ Writing sync-config.yml with host=$GITLAB_HOST and projectId=$PROJECT_ID..."
+          cat > .github/sync-config.yml << EOF
+          github:
+            enabled: true
+            sync:
+              branches: { enabled: true }
+              tags: { enabled: true }
+              releases: { enabled: true }
+              pullRequests: { enabled: false }
+              issues: { enabled: false }
+
+          gitlab:
+            enabled: true
+            host: '${GITLAB_HOST}'
+            projectId: ${PROJECT_ID}
+            sync:
+              branches: { enabled: true, protected: false }
+              tags: { enabled: true }
+              releases: { enabled: true }
+              pullRequests: { enabled: false }
+              issues: { enabled: false }
+          EOF
+          echo "✅ Sync config ready (projectId: $PROJECT_ID)"
+
+      - name: 🔄 Sync with GitLab
+        uses: OpenSaucedHub/advanced-git-sync@v1.5.5
+        with:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_ADMIN_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}        
+        env:
+          TYPE: server
